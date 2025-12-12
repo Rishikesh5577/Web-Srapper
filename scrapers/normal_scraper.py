@@ -39,6 +39,10 @@ class NormalScraper:
         # Create data folder for product information
         self.data_folder = os.path.join(output_folder, 'data')
         os.makedirs(self.data_folder, exist_ok=True)
+        
+        # Track downloaded image URLs to avoid duplicates
+        self.downloaded_urls = set()
+        self.downloaded_filenames = set()
     
     def _log(self, message):
         """Log a message using the callback"""
@@ -83,11 +87,33 @@ class NormalScraper:
         
         return False
     
+    def _sanitize_filename(self, filename):
+        """Sanitize filename for filesystem safety while preserving original name"""
+        # Remove or replace invalid characters for Windows/Linux filesystems
+        invalid_chars = '<>:"/\\|?*'
+        for char in invalid_chars:
+            filename = filename.replace(char, '_')
+        
+        # Remove leading/trailing spaces and dots
+        filename = filename.strip(' .')
+        
+        # Limit filename length (Windows has 255 char limit)
+        if len(filename) > 200:
+            name, ext = os.path.splitext(filename)
+            filename = name[:200-len(ext)] + ext
+        
+        return filename if filename else 'image'
+    
     def _download_image(self, img_url, page_num, img_index):
-        """Download an image from URL"""
+        """Download an image from URL using original filename"""
         try:
-            # Clean URL - remove fragments and some query params
+            # Clean URL - remove fragments
             clean_url = img_url.split('#')[0]
+            
+            # Check if this URL was already downloaded (duplicate check)
+            if clean_url in self.downloaded_urls:
+                self._log(f"Skipping duplicate image URL: {img_url}")
+                return None
             
             response = self.session.get(clean_url, timeout=15, stream=True, allow_redirects=True)
             response.raise_for_status()
@@ -97,9 +123,21 @@ class NormalScraper:
             if 'image' not in content_type and content_type:
                 self._log(f"Warning: {img_url} may not be an image (Content-Type: {content_type})")
             
-            # Determine file extension from URL or Content-Type
+            # Extract original filename from URL
             parsed = urlparse(clean_url)
-            ext = os.path.splitext(parsed.path)[1]
+            original_filename = os.path.basename(parsed.path)
+            
+            # If no filename in URL, try to get from Content-Disposition header
+            if not original_filename or original_filename == '':
+                content_disposition = response.headers.get('Content-Disposition', '')
+                if 'filename=' in content_disposition:
+                    original_filename = content_disposition.split('filename=')[1].strip('"\'')
+            
+            # Determine file extension from original filename, URL, or Content-Type
+            if original_filename and '.' in original_filename:
+                ext = os.path.splitext(original_filename)[1]
+            else:
+                ext = os.path.splitext(parsed.path)[1]
             
             # If no extension, try to get from Content-Type
             if not ext or ext == '':
@@ -111,20 +149,38 @@ class NormalScraper:
                     ext = '.gif'
                 elif 'webp' in content_type:
                     ext = '.webp'
+                elif 'svg' in content_type:
+                    ext = '.svg'
                 else:
                     ext = '.jpg'  # Default
             
-            # Create filename with sanitization
-            safe_filename = f"page_{page_num}_img_{img_index}{ext}"
+            # Use original filename if available, otherwise create one
+            if original_filename and original_filename != '':
+                # Remove extension from original filename and add correct one
+                base_name = os.path.splitext(original_filename)[0]
+                safe_filename = self._sanitize_filename(base_name) + ext
+            else:
+                # Fallback: use URL path segment or create generic name
+                path_segments = [s for s in parsed.path.split('/') if s]
+                if path_segments:
+                    base_name = os.path.splitext(path_segments[-1])[0]
+                    safe_filename = self._sanitize_filename(base_name) + ext
+                else:
+                    safe_filename = f"image_{page_num}_{img_index}{ext}"
+            
+            # Check if file with same name already exists (duplicate check)
+            if safe_filename in self.downloaded_filenames:
+                self._log(f"Skipping duplicate image filename: {safe_filename}")
+                return None
+            
             filepath = os.path.join(self.images_folder, safe_filename)
             
-            # Handle duplicate filenames
-            counter = 1
-            original_filepath = filepath
-            while os.path.exists(filepath):
-                name, ext = os.path.splitext(original_filepath)
-                filepath = f"{name}_{counter}{ext}"
-                counter += 1
+            # If file already exists on disk, skip it
+            if os.path.exists(filepath):
+                self._log(f"Skipping duplicate file (already exists): {safe_filename}")
+                self.downloaded_urls.add(clean_url)
+                self.downloaded_filenames.add(safe_filename)
+                return filepath
             
             # Save image
             with open(filepath, 'wb') as f:
@@ -134,6 +190,9 @@ class NormalScraper:
             
             # Verify file was saved and has content
             if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
+                # Mark as downloaded
+                self.downloaded_urls.add(clean_url)
+                self.downloaded_filenames.add(safe_filename)
                 return filepath
             else:
                 self._log(f"Warning: Downloaded file is empty: {filepath}")
